@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>برتشيسي 1v1 أونلاين</title>
+  <script src="/socket.io/socket.io.js"></script>
+  <style>
+    body {
+      font-family: Tahoma, Arial, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      margin: 0;
+      padding: 12px;
+      text-align: center;
+    }
+    .card {
+      max-width: 560px;
+      margin: 0 auto 12px;
+      background: #1e293b;
+      border-radius: 12px;
+      padding: 14px;
+    }
+    input, button {
+      border: none;
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: bold;
+      margin: 4px;
+    }
+    input {
+      background: #0f172a;
+      color: #fff;
+      border: 1px solid #475569;
+    }
+    button { cursor: pointer; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-green { background: #10b981; color: #fff; }
+    .btn-red { background: #ef4444; color: #fff; }
+    .btn-gold { background: #f59e0b; color: #111827; font-size: 15px; }
+    .btn-blue { background: #3b82f6; color: #fff; }
+    .balance { font-size: 20px; font-weight: bold; color: #34d399; margin: 8px 0; }
+    .pawn-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: #334155;
+      padding: 8px 12px;
+      border-radius: 8px;
+      margin: 6px 0;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .track {
+      display: grid;
+      grid-template-columns: repeat(13, 1fr);
+      gap: 3px;
+      margin-top: 10px;
+    }
+    .cell {
+      background: #0f172a;
+      border: 1px solid #475569;
+      border-radius: 4px;
+      padding: 4px 2px;
+      font-size: 10px;
+      min-height: 26px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+    }
+    .cell.safe { border-color: #22c55e; background: #052e16; }
+    .log {
+      background: #090d16;
+      padding: 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      color: #cbd5e1;
+      text-align: right;
+      min-height: 45px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h3>👤 دخول اللاعب والمحفظة</h3>
+    <input id="nameInput" placeholder="اكتب اسمك هنا..." />
+    <button class="btn-blue" onclick="login()">دخول</button>
+    <div id="userInfo" style="margin-top:6px; font-size:13px;"></div>
+    <div class="balance" id="balText">0.00 $</div>
+    <button class="btn-green" onclick="deposit()">+ شحن 5$</button>
+    <button class="btn-red" onclick="withdraw()">- سحب 10$</button>
+  </div>
+
+  <div class="card">
+    <h2>🎲 برتشيسي 1 ضد 1 (رهان 2$)</h2>
+    <div style="font-size:12px; color:#fbbf24; margin-bottom:8px;">
+      المجموع: 4.00$ | عمولة 10%: 0.40$ | ربح الفائز: 3.60$
+    </div>
+    <button id="findBtn" class="btn-blue" onclick="findMatch()" disabled>بحث عن خصم (2$)</button>
+    <h3 id="turnText">غير متصل بمباراة</h3>
+    <button id="rollBtn" class="btn-gold" onclick="rollDice()" disabled>🎲 رمي النردين</button>
+    <div id="diceText" style="margin-top:8px; font-weight:bold;"></div>
+  </div>
+
+  <div class="card" id="pawnsArea"></div>
+
+  <div class="card">
+    <h4>خريطة المسار (52 خانة - الخانات الخضراء آمنة ★)</h4>
+    <div id="trackGrid" class="track"></div>
+  </div>
+
+  <div class="card">
+    <div id="logBox" class="log">سجّل اسمك أولاً باش تبدأ.</div>
+  </div>
+
+  <script>
+    const socket = io();
+    const SAFE_SQUARES = [0, 8, 16, 26, 34, 42];
+    const FINISH_STEP = 57;
+
+    let myName = '';
+    let currentRoom = null;
+
+    function setLog(msg) {
+      document.getElementById('logBox').innerText = msg;
+    }
+
+    function login() {
+      const name = document.getElementById('nameInput').value.trim();
+      if (!name) return setLog('اكتب اسمك أولاً.');
+      myName = name;
+      socket.emit('login', myName);
+      document.getElementById('userInfo').innerText = `مرحباً: ${myName}`;
+      document.getElementById('findBtn').disabled = false;
+    }
+
+    function deposit() {
+      if (!myName) return setLog('سجّل اسمك أولاً.');
+      socket.emit('deposit', 5);
+    }
+
+    function withdraw() {
+      if (!myName) return setLog('سجّل اسمك أولاً.');
+      socket.emit('withdraw', 10);
+    }
+
+    function findMatch() {
+      socket.emit('findMatch');
+    }
+
+    function rollDice() {
+      if (!currentRoom) return;
+      socket.emit('rollDice', currentRoom.id);
+    }
+
+    function movePawn(pawnIdx, dieIdx) {
+      if (!currentRoom) return;
+      socket.emit('movePawn', { roomId: currentRoom.id, pawnIdx, dieIdx });
+    }
+
+    function getGlobalIndex(playerIndex, steps) {
+      if (steps < 0 || steps > 51) return null;
+      const offset = playerIndex === 0 ? 0 : 26;
+      return (offset + steps) % 52;
+    }
+
+    function canMove(steps, dieVal) {
+      if (steps === FINISH_STEP) return false;
+      if (steps === -1) return dieVal === 5;
+      return steps + dieVal <= FINISH_STEP;
+    }
+
+    function renderGame(room) {
+      currentRoom = room;
+      const activePlayer = room.players[room.turn];
+      const isMyTurn = activePlayer && activePlayer.socketId === socket.id;
+
+      document.getElementById('turnText').innerText = activePlayer
+        ? `الدور الآن: ${activePlayer.name} (${activePlayer.color})`
+        : 'انتهت المباراة';
+
+      document.getElementById('rollBtn').disabled = !isMyTurn || room.hasRolled;
+      document.getElementById('diceText').innerText = room.availableDice.length
+        ? `النرد المتاح: [ ${room.availableDice.join(' ، ')} ]`
+        : '';
+
+      const area = document.getElementById('pawnsArea');
+      area.innerHTML = '';
+
+      room.players.forEach((pl, pIdx) => {
+        let html = `<h4>${pl.name} (${pl.color})</h4>`;
+        pl.pawns.forEach((steps, idx) => {
+          const label = steps === -1
+            ? 'في الدار (يحتاج 5)'
+            : steps === FINISH_STEP
+              ? 'وصل للنهاية ✅'
+              : `الخطوة ${steps} / ${FINISH_STEP}`;
+
+          let btns = '';
+          if (isMyTurn && room.hasRolled && pl.socketId === socket.id) {
+            room.availableDice.forEach((dVal, dIdx) => {
+              if (canMove(steps, dVal)) {
+                btns += `<button class="btn-green" onclick="movePawn(${idx}, ${dIdx})">العب ${dVal}</button>`;
+              }
+            });
+          }
+
+          html += `<div class="pawn-row"><span>بيدق #${idx + 1}: <strong>${label}</strong></span><div>${btns}</div></div>`;
+        });
+        area.innerHTML += html;
+      });
+
+      const track = document.getElementById('trackGrid');
+      track.innerHTML = '';
+      for (let i = 0; i < 52; i++) {
+        const isSafe = SAFE_SQUARES.includes(i);
+        let markers = '';
+        room.players.forEach((pl, pIdx) => {
+          pl.pawns.forEach((steps, pawnIdx) => {
+            if (getGlobalIndex(pIdx, steps) === i) {
+              markers += `<span>P${pIdx + 1}#${pawnIdx + 1} </span>`;
+            }
+          });
+        });
+        track.innerHTML += `<div class="cell ${isSafe ? 'safe' : ''}"><span>${i}${isSafe ? '★' : ''}</span><span>${markers}</span></div>`;
+      }
+    }
+
+    socket.on('walletUpdate', (user) => {
+      document.getElementById('balText').innerText = `${Number(user.balance).toFixed(2)} $`;
+    });
+
+    socket.on('waiting', (msg) => setLog(msg));
+    socket.on('infoMsg', (msg) => setLog(msg));
+    socket.on('errorMsg', (msg) => setLog('❌ ' + msg));
+
+    socket.on('matchStarted', ({ room, log }) => {
+      document.getElementById('findBtn').disabled = true;
+      setLog(log);
+      renderGame(room);
+    });
+
+    socket.on('updateState', ({ room, log }) => {
+      setLog(log);
+      renderGame(room);
+    });
+
+    socket.on('gameOver', ({ winner, prize, commission }) => {
+      currentRoom = null;
+      document.getElementById('findBtn').disabled = false;
+      document.getElementById('rollBtn').disabled = true;
+      setLog(`🏆 فاز ${winner}! ربح الصافي: ${prize}$ (عمولة المنصة 10%: ${commission}$).`);
+    });
+  </script>
+</body>
+</html>
