@@ -1,0 +1,238 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const crypto = require('crypto');
+const path = require('path');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: '*' } });
+
+app.use(express.static(path.join(__dirname, 'public')));
+
+const SAFE_SQUARES = [0, 8, 16, 26, 34, 42];
+const COMMISSION_RATE = 0.10;
+const MAX_DEPOSIT = 5;
+const MAX_WITHDRAW = 10;
+const PLAY_BET = 2;
+const FINISH_STEP = 57;
+
+const users = {};
+let waitingPlayer = null;
+const rooms = {};
+let platformEarnings = 0;
+
+function rollTwoDice() {
+  return [crypto.randomInt(1, 7), crypto.randomInt(1, 7)];
+}
+
+function getGlobalPos(playerIndex, steps) {
+  if (steps < 0 || steps > 51) return null;
+  const offset = playerIndex === 0 ? 0 : 26;
+  return (offset + steps) % 52;
+}
+
+function canMovePawn(steps, dieVal) {
+  if (steps === FINISH_STEP) return false;
+  if (steps === -1) return dieVal === 5;
+  return steps + dieVal <= FINISH_STEP;
+}
+
+function hasAnyMove(pawns, diceArr) {
+  return diceArr.some(d => pawns.some(p => canMovePawn(p, d)));
+}
+
+io.on('connection', (socket) => {
+  socket.on('login', (username) => {
+    const cleanName = (username || 'لاعب').trim().slice(0, 24) || 'لاعب';
+    if (!users[cleanName]) {
+      users[cleanName] = { username: cleanName, balance: 10.00 };
+    }
+    socket.username = cleanName;
+    socket.emit('walletUpdate', users[cleanName]);
+  });
+
+  socket.on('deposit', (amount) => {
+    const user = users[socket.username];
+    const val = Number(amount);
+    if (!user || val <= 0 || val > MAX_DEPOSIT) {
+      return socket.emit('errorMsg', `الحد الأقصى للشحن هو ${MAX_DEPOSIT}$ فقط.`);
+    }
+    user.balance += val;
+    socket.emit('walletUpdate', user);
+    socket.emit('infoMsg', `تم شحن ${val.toFixed(2)}$ بنجاح.`);
+  });
+
+  socket.on('withdraw', (amount) => {
+    const user = users[socket.username];
+    const val = Number(amount);
+    if (!user || val <= 0 || val > MAX_WITHDRAW) {
+      return socket.emit('errorMsg', `الحد الأقصى للسحب هو ${MAX_WITHDRAW}$ فقط.`);
+    }
+    if (user.balance < val) {
+      return socket.emit('errorMsg', 'الرصيد غير كافٍ للسحب.');
+    }
+    user.balance -= val;
+    socket.emit('walletUpdate', user);
+    socket.emit('infoMsg', `تم سحب ${val.toFixed(2)}$ بنجاح.`);
+  });
+
+  socket.on('findMatch', () => {
+    const user = users[socket.username];
+    if (!user) return;
+    if (user.balance < PLAY_BET) {
+      return socket.emit('errorMsg', `رصيدك أقل من ${PLAY_BET}$. اشحن أولاً.`);
+    }
+
+    if (waitingPlayer && waitingPlayer.socket.id !== socket.id) {
+      const p1 = waitingPlayer;
+      const p2 = { socket, username: user.username };
+      waitingPlayer = null;
+
+      if (users[p1.username].balance < PLAY_BET || users[p2.username].balance < PLAY_BET) {
+        return socket.emit('errorMsg', 'أحد اللاعبين رصيده غير كافٍ.');
+      }
+
+      users[p1.username].balance -= PLAY_BET;
+      users[p2.username].balance -= PLAY_BET;
+      p1.socket.emit('walletUpdate', users[p1.username]);
+      p2.socket.emit('walletUpdate', users[p2.username]);
+
+      const roomId = 'room_' + crypto.randomBytes(4).toString('hex');
+      p1.socket.join(roomId);
+      p2.socket.join(roomId);
+
+      const pot = PLAY_BET * 2;
+      rooms[roomId] = {
+        id: roomId,
+        pot,
+        turn: 0,
+        hasRolled: false,
+        lastDice: [],
+        availableDice: [],
+        doublesStreak: 0,
+        players: [
+          { socketId: p1.socket.id, name: p1.username, color: 'أحمر', pawns: [-1, -1, -1, -1] },
+          { socketId: p2.socket.id, name: p2.username, color: 'أزرق', pawns: [-1, -1, -1, -1] }
+        ]
+      };
+
+      io.to(roomId).emit('matchStarted', {
+        room: rooms[roomId],
+        log: `بدأت المباراة! تم خصم ${PLAY_BET}$ من كل لاعب. ربح الفائز: ${(pot * 0.9).toFixed(2)}$.`
+      });
+    } else {
+      waitingPlayer = { socket, username: user.username };
+      socket.emit('waiting', 'في انتظار دخول لاعب آخر من هاتف آخر (الرهان 2$) ...');
+    }
+  });
+
+  socket.on('rollDice', (roomId) => {
+    const room = rooms[roomId];
+    if (!room || room.hasRolled) return;
+    const player = room.players[room.turn];
+    if (socket.id !== player.socketId) return;
+
+    const [d1, d2] = rollTwoDice();
+    const isDouble = d1 === d2;
+    room.lastDice = [d1, d2];
+    room.availableDice = [d1, d2];
+    room.hasRolled = true;
+
+    if (isDouble) {
+      room.doublesStreak += 1;
+      if (room.doublesStreak >= 3) {
+        room.doublesStreak = 0;
+        room.hasRolled = false;
+        room.availableDice = [];
+        room.turn = room.turn === 0 ? 1 : 0;
+        return io.to(roomId).emit('updateState', {
+          room,
+          log: `${player.name} جاب 3 مزدوجات متتالية. انتقل الدور.`
+        });
+      }
+    } else {
+      room.doublesStreak = 0;
+    }
+
+    if (!hasAnyMove(player.pawns, room.availableDice)) {
+      room.hasRolled = false;
+      room.availableDice = [];
+      if (!isDouble) room.turn = room.turn === 0 ? 1 : 0;
+      return io.to(roomId).emit('updateState', {
+        room,
+        log: `${player.name} رمى [${d1}, ${d2}] ولا توجد نقلة متاحة.`
+      });
+    }
+
+    io.to(roomId).emit('updateState', {
+      room,
+      log: `${player.name} رمى النردين: [${d1}] و [${d2}]`
+    });
+  });
+
+  socket.on('movePawn', ({ roomId, pawnIdx, dieIdx }) => {
+    const room = rooms[roomId];
+    if (!room || !room.hasRolled) return;
+    const pIdx = room.turn;
+    const oppIdx = pIdx === 0 ? 1 : 0;
+    const player = room.players[pIdx];
+    const opponent = room.players[oppIdx];
+
+    if (socket.id !== player.socketId) return;
+    const dieVal = room.availableDice[dieIdx];
+    const currentSteps = player.pawns[pawnIdx];
+    if (dieVal === undefined || !canMovePawn(currentSteps, dieVal)) return;
+
+    const nextSteps = currentSteps === -1 ? 0 : currentSteps + dieVal;
+    player.pawns[pawnIdx] = nextSteps;
+    room.availableDice.splice(dieIdx, 1);
+
+    let msg = `${player.name} حرّك البيدق #${pawnIdx + 1} بـ (${dieVal}).`;
+    const globalPos = getGlobalPos(pIdx, nextSteps);
+
+    if (globalPos !== null && !SAFE_SQUARES.includes(globalPos)) {
+      opponent.pawns.forEach((oppSteps, idx) => {
+        if (getGlobalPos(oppIdx, oppSteps) === globalPos) {
+          opponent.pawns[idx] = -1;
+          msg += ` أكل بيدق الخصم في الخانة ${globalPos}!`;
+        }
+      });
+    }
+
+    if (player.pawns.every(p => p === FINISH_STEP)) {
+      const commission = room.pot * COMMISSION_RATE;
+      const prize = room.pot - commission;
+      users[player.name].balance += prize;
+      platformEarnings += commission;
+
+      io.to(player.socketId).emit('walletUpdate', users[player.name]);
+      io.to(roomId).emit('gameOver', {
+        winner: player.name,
+        prize: prize.toFixed(2),
+        commission: commission.toFixed(2)
+      });
+      delete rooms[roomId];
+      return;
+    }
+
+    if (room.availableDice.length === 0 || !hasAnyMove(player.pawns, room.availableDice)) {
+      const isDouble = room.lastDice[0] === room.lastDice[1];
+      room.availableDice = [];
+      room.hasRolled = false;
+      if (!isDouble) room.turn = oppIdx;
+      else msg += ' مزدوج! رمية إضافية.';
+    }
+
+    io.to(roomId).emit('updateState', { room, log: msg });
+  });
+
+  socket.on('disconnect', () => {
+    if (waitingPlayer && waitingPlayer.socket.id === socket.id) {
+      waitingPlayer = null;
+    }
+  });
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log('Server running on port', PORT));
